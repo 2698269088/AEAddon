@@ -10,7 +10,7 @@ import java.util.logging.Logger;
  * the ASM transformer before any plugin classes are loaded.
  * 
  * Usage: Add to server startup flags:
- *   -javaagent:plugins/AEAddon-1.0.jar
+ *   -javaagent:plugins/AEAddon-1.2.jar
  */
 public class FoliaFixAgent {
 

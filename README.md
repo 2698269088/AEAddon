@@ -153,7 +153,7 @@ ASM 转换器会拦截以下 AE 类：
 
 ### 安装 AEAddon
 
-1. 将 `AEAddon-1.0.jar` 放入服务器的 `plugins` 文件夹
+1. 将 `AEAddon-1.2.jar` 放入服务器的 `plugins` 文件夹
 2. 确保已安装 AdvancedEnchantments 插件
 3. **修改 AE 插件的 plugin.yml（重要）**
    

@@ -1,6 +1,7 @@
 package top.mcocet.aEAddon.foliafix;
 
 import org.bukkit.Bukkit;
+import org.bukkit.Location;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.scheduler.BukkitScheduler;
 import org.bukkit.scheduler.BukkitTask;
@@ -32,11 +33,17 @@ public class AEFoliaSchedulerHelper {
 
     // Folia scheduler instances and methods (reflection, so this compiles on Paper too)
     private static Object globalRegionScheduler = null;
+    private static Object regionScheduler = null;
     private static Object asyncScheduler = null;
     private static Method globalExecute = null;
     private static Method globalRunDelayed = null;
     private static Method globalRunAtFixedRate = null;
     private static Method globalCancelTasks = null;
+    private static Method regionExecute = null;
+    private static Method regionRunDelayed = null;
+    private static Method regionRunAtFixedRate = null;
+    private static boolean regionDelayedLocationFirst = true;
+    private static boolean regionFixedRateLocationFirst = true;
     private static Method asyncRunNow = null;
     private static Method asyncRunDelayed = null;
     private static Method asyncRunAtFixedRate = null;
@@ -66,10 +73,29 @@ public class AEFoliaSchedulerHelper {
             schedulerProxy = (BukkitScheduler) Proxy.newProxyInstance(
                     BukkitScheduler.class.getClassLoader(),
                     new Class<?>[] { BukkitScheduler.class },
-                    new SchedulerProxyHandler()
+                    new SchedulerProxyHandler(null)
             );
         }
         return schedulerProxy;
+    }
+
+    /**
+     * Returns a scheduler proxy whose sync tasks run on the region owning the given location.
+     * Used for delayed block tasks that must execute on that block's region thread on Folia.
+     */
+    public static BukkitScheduler getSchedulerAt(Location location) {
+        if (!isFolia || location == null) {
+            return getScheduler();
+        }
+        return (BukkitScheduler) Proxy.newProxyInstance(
+                BukkitScheduler.class.getClassLoader(),
+                new Class<?>[] { BukkitScheduler.class },
+                new SchedulerProxyHandler(location.clone())
+        );
+    }
+
+    public static boolean isFolia() {
+        return isFolia;
     }
 
     private static boolean checkFolia() {
@@ -98,6 +124,29 @@ public class AEFoliaSchedulerHelper {
             globalRunDelayed = globalClass.getMethod("runDelayed", pluginClass, consumerClass, long.class);
             globalRunAtFixedRate = globalClass.getMethod("runAtFixedRate", pluginClass, consumerClass, long.class, long.class);
             globalCancelTasks = globalClass.getMethod("cancelTasks", pluginClass);
+
+            try {
+                regionScheduler = serverClass.getMethod("getRegionScheduler").invoke(server);
+                Class<?> regionClass = regionScheduler.getClass();
+                regionExecute = regionClass.getMethod("execute", pluginClass, Location.class, runnableClass);
+                try {
+                    regionRunDelayed = regionClass.getMethod("runDelayed", pluginClass, Location.class, consumerClass, long.class);
+                    regionRunAtFixedRate = regionClass.getMethod("runAtFixedRate", pluginClass, Location.class, consumerClass, long.class, long.class);
+                    regionDelayedLocationFirst = true;
+                    regionFixedRateLocationFirst = true;
+                } catch (NoSuchMethodException locationFirstMissing) {
+                    regionRunDelayed = regionClass.getMethod("runDelayed", pluginClass, consumerClass, long.class, Location.class);
+                    regionRunAtFixedRate = regionClass.getMethod("runAtFixedRate", pluginClass, consumerClass, long.class, long.class, Location.class);
+                    regionDelayedLocationFirst = false;
+                    regionFixedRateLocationFirst = false;
+                }
+            } catch (Exception regionError) {
+                regionScheduler = null;
+                regionExecute = null;
+                regionRunDelayed = null;
+                regionRunAtFixedRate = null;
+                LOGGER.log(Level.WARNING, "[AEAddon-FoliaFix] Failed to initialize RegionScheduler helper: " + regionError.getMessage(), regionError);
+            }
 
             Class<?> asyncClass = asyncScheduler.getClass();
             asyncRunNow = asyncClass.getMethod("runNow", pluginClass, consumerClass);
@@ -177,6 +226,102 @@ public class AEFoliaSchedulerHelper {
             return bukkitTask;
         } catch (Exception e) {
             logException(plugin, "runTaskTimer", e);
+            return null;
+        }
+    }
+
+    // ==================== Region-bound sync tasks ====================
+
+    /**
+     * Runs a task on the region owning the given location on the next tick.
+     * Used by block helpers that are invoked from a thread that does not own the block.
+     */
+    public static void runOnRegion(Plugin plugin, Location location, Runnable task) {
+        if (!isFolia || location == null) {
+            task.run();
+            return;
+        }
+        if (regionScheduler == null || regionExecute == null) {
+            try {
+                globalExecute.invoke(globalRegionScheduler, plugin, wrap(plugin, task));
+            } catch (Exception e) {
+                logException(plugin, "runOnRegion", e);
+            }
+            return;
+        }
+        try {
+            regionExecute.invoke(regionScheduler, plugin, location, wrap(plugin, task));
+        } catch (Exception e) {
+            logException(plugin, "runOnRegion", e);
+        }
+    }
+
+    private static BukkitTask runTaskAtLocation(Plugin plugin, Runnable task, Location location) {
+        try {
+            BukkitTask[] taskHolder = new BukkitTask[1];
+            Runnable wrapped = wrap(plugin, task, taskHolder);
+            regionExecute.invoke(regionScheduler, plugin, location, wrapped);
+            BukkitTask bukkitTask = new DummyBukkitTask(plugin, nextId.getAndIncrement(), true);
+            taskHolder[0] = bukkitTask;
+            if (task instanceof org.bukkit.scheduler.BukkitRunnable) {
+                injectBukkitRunnableTask((org.bukkit.scheduler.BukkitRunnable) task, bukkitTask);
+            }
+            return bukkitTask;
+        } catch (Exception e) {
+            logException(plugin, "runTaskAtLocation", e);
+            return null;
+        }
+    }
+
+    private static BukkitTask runTaskLaterAtLocation(Plugin plugin, Runnable task, long delay, Location location) {
+        try {
+            BukkitTask[] taskHolder = new BukkitTask[1];
+            Runnable wrapped = wrap(plugin, task, taskHolder);
+            Consumer<Object> consumer = t -> wrapped.run();
+            long clampedDelay = Math.max(1L, delay);
+            Object foliaTask;
+            if (regionDelayedLocationFirst) {
+                foliaTask = regionRunDelayed.invoke(regionScheduler, plugin, location, consumer, clampedDelay);
+            } else {
+                foliaTask = regionRunDelayed.invoke(regionScheduler, plugin, consumer, clampedDelay, location);
+            }
+            int id = nextId.getAndIncrement();
+            foliaTasks.put(id, foliaTask);
+            BukkitTask bukkitTask = new FoliaBukkitTask(plugin, id, true, foliaTask);
+            taskHolder[0] = bukkitTask;
+            if (task instanceof org.bukkit.scheduler.BukkitRunnable) {
+                injectBukkitRunnableTask((org.bukkit.scheduler.BukkitRunnable) task, bukkitTask);
+            }
+            return bukkitTask;
+        } catch (Exception e) {
+            logException(plugin, "runTaskLaterAtLocation", e);
+            return null;
+        }
+    }
+
+    private static BukkitTask runTaskTimerAtLocation(Plugin plugin, Runnable task, long delay, long period, Location location) {
+        try {
+            BukkitTask[] taskHolder = new BukkitTask[1];
+            Runnable wrapped = wrap(plugin, task, taskHolder);
+            Consumer<Object> consumer = t -> wrapped.run();
+            long clampedDelay = Math.max(1L, delay);
+            long clampedPeriod = Math.max(1L, period);
+            Object foliaTask;
+            if (regionFixedRateLocationFirst) {
+                foliaTask = regionRunAtFixedRate.invoke(regionScheduler, plugin, location, consumer, clampedDelay, clampedPeriod);
+            } else {
+                foliaTask = regionRunAtFixedRate.invoke(regionScheduler, plugin, consumer, clampedDelay, clampedPeriod, location);
+            }
+            int id = nextId.getAndIncrement();
+            foliaTasks.put(id, foliaTask);
+            BukkitTask bukkitTask = new FoliaBukkitTask(plugin, id, true, foliaTask);
+            taskHolder[0] = bukkitTask;
+            if (task instanceof org.bukkit.scheduler.BukkitRunnable) {
+                injectBukkitRunnableTask((org.bukkit.scheduler.BukkitRunnable) task, bukkitTask);
+            }
+            return bukkitTask;
+        } catch (Exception e) {
+            logException(plugin, "runTaskTimerAtLocation", e);
             return null;
         }
     }
@@ -392,6 +537,12 @@ public class AEFoliaSchedulerHelper {
 
     private static class SchedulerProxyHandler implements InvocationHandler {
 
+        private final Location boundLocation;
+
+        SchedulerProxyHandler(Location boundLocation) {
+            this.boundLocation = boundLocation;
+        }
+
         @Override
         public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
             if (args == null) {
@@ -401,10 +552,19 @@ public class AEFoliaSchedulerHelper {
             String name = method.getName();
             switch (name) {
                 case "runTask":
+                    if (boundLocation != null && isFolia) {
+                        return runTaskAtLocation((Plugin) args[0], castRunnable(args[1]), boundLocation);
+                    }
                     return runTask((Plugin) args[0], castRunnable(args[1]));
                 case "runTaskLater":
+                    if (boundLocation != null && isFolia) {
+                        return runTaskLaterAtLocation((Plugin) args[0], castRunnable(args[1]), castLong(args[2]), boundLocation);
+                    }
                     return runTaskLater((Plugin) args[0], castRunnable(args[1]), castLong(args[2]));
                 case "runTaskTimer":
+                    if (boundLocation != null && isFolia) {
+                        return runTaskTimerAtLocation((Plugin) args[0], castRunnable(args[1]), castLong(args[2]), castLong(args[3]), boundLocation);
+                    }
                     return runTaskTimer((Plugin) args[0], castRunnable(args[1]), castLong(args[2]), castLong(args[3]));
                 case "runTaskAsynchronously":
                     return runTaskAsynchronously((Plugin) args[0], castRunnable(args[1]));
@@ -414,7 +574,15 @@ public class AEFoliaSchedulerHelper {
                     return runTaskTimerAsynchronously((Plugin) args[0], castRunnable(args[1]), castLong(args[2]), castLong(args[3]));
                 case "scheduleSyncDelayedTask":
                     if (args.length == 2) {
+                        if (boundLocation != null && isFolia) {
+                            BukkitTask t = runTaskLaterAtLocation((Plugin) args[0], castRunnable(args[1]), 1L, boundLocation);
+                            return t != null ? t.getTaskId() : -1;
+                        }
                         return scheduleSyncDelayedTask((Plugin) args[0], castRunnable(args[1]));
+                    }
+                    if (boundLocation != null && isFolia) {
+                        BukkitTask t = runTaskLaterAtLocation((Plugin) args[0], castRunnable(args[1]), castLong(args[2]), boundLocation);
+                        return t != null ? t.getTaskId() : -1;
                     }
                     return scheduleSyncDelayedTask((Plugin) args[0], castRunnable(args[1]), castLong(args[2]));
                 case "scheduleAsyncDelayedTask":

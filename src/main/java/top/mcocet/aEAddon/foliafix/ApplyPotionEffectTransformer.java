@@ -33,10 +33,18 @@ public class ApplyPotionEffectTransformer implements ClassFileTransformer {
     private static int bukkitRunnablePatchCount = 0;
     private static int foliaSchedulerAsyncRewriteCount = 0;
     private static int concurrencyPatchCount = 0;
+    private static int blockPatchCount = 0;
+    private static int regionSchedulerLocationPatchCount = 0;
 
     private static final String HELPER_CLASS = "top/mcocet/aEAddon/foliafix/FoliaPotionHelper";
     private static final String SCHEDULER_HELPER_CLASS = "top/mcocet/aEAddon/foliafix/AEFoliaSchedulerHelper";
+    private static final String BLOCK_HELPER_CLASS = "top/mcocet/aEAddon/foliafix/AEFoliaBlockHelper";
     private static final String CONCURRENCY_HELPER_CLASS = "top/mcocet/aEAddon/foliafix/ActionExecutionConcurrencyHelper";
+    private static final String REALLY_FAST_BLOCK_HANDLER_CLASS = "net/advancedplugins/ae/impl/utils/ReallyFastBlockHandler";
+    private static final Set<String> BLOCK_LATE_RESTORE_CLASSES = new HashSet<>(Arrays.asList(
+            "net/advancedplugins/ae/impl/effects/effects/effects/internal/WaterWalkerEffect",
+            "net/advancedplugins/ae/impl/effects/effects/effects/internal/LavaWalkerEffect"
+    ));
     private static final String BUKKIT_CLASS = "org/bukkit/Bukkit";
     private static final String BUKKIT_SCHEDULER_CLASS = "org/bukkit/scheduler/BukkitScheduler";
     private static final String ACTION_EXECUTION_CLASS = "net/advancedplugins/ae/impl/effects/effects/actions/ActionExecution";
@@ -50,7 +58,9 @@ public class ApplyPotionEffectTransformer implements ClassFileTransformer {
                 + ", schedulerPatches=" + schedulerPatchCount
                 + ", bukkitRunnablePatches=" + bukkitRunnablePatchCount
                 + ", foliaSchedulerAsyncRewrites=" + foliaSchedulerAsyncRewriteCount
-                + ", concurrencyPatches=" + concurrencyPatchCount;
+                + ", concurrencyPatches=" + concurrencyPatchCount
+                + ", blockPatches=" + blockPatchCount
+                + ", regionSchedulerLocationPatches=" + regionSchedulerLocationPatchCount;
     }
 
     private static void logInfo(String message) {
@@ -313,10 +323,29 @@ public class ApplyPotionEffectTransformer implements ClassFileTransformer {
 
             if (patchConcurrency && isDisabledAbilitiesAccessor(name, descriptor)) {
                 concurrencyPatchCount++;
-                return new DelegateToHelperMethodRewriter(mv, CONCURRENCY_HELPER_CLASS, name, descriptor);
+                return new DelegateToHelperMethodRewriter(mv, CONCURRENCY_HELPER_CLASS, name, descriptor, true);
             }
 
-            return new EffectMethodVisitor(mv, patchEntity, patchScheduler, className.startsWith("net/advancedplugins/ae/"));
+            if (patchScheduler
+                    && REALLY_FAST_BLOCK_HANDLER_CLASS.equals(className)
+                    && "setType".equals(name)
+                    && "(Lorg/bukkit/Material;[Lorg/bukkit/block/Block;)V".equals(descriptor)) {
+                blockPatchCount++;
+                logInfo("[AEAddon-FoliaFix] Rewriting ReallyFastBlockHandler.setType to region-safe helper");
+                return new DelegateToHelperMethodRewriter(mv, BLOCK_HELPER_CLASS, name, descriptor, false);
+            }
+
+            boolean regionBoundDelayedTask = patchScheduler
+                    && BLOCK_LATE_RESTORE_CLASSES.contains(className)
+                    && "removeBlockLater".equals(name)
+                    && "([Lorg/bukkit/block/Block;Lorg/bukkit/Material;)V".equals(descriptor);
+            if (regionBoundDelayedTask) {
+                regionSchedulerLocationPatchCount++;
+                logInfo("[AEAddon-FoliaFix] Binding delayed block restore task to region scheduler: " + className);
+            }
+
+            return new EffectMethodVisitor(mv, patchEntity, patchScheduler,
+                    className.startsWith("net/advancedplugins/ae/"), regionBoundDelayedTask);
         }
 
         private boolean isDisabledAbilitiesAccessor(String name, String descriptor) {
@@ -347,12 +376,15 @@ public class ApplyPotionEffectTransformer implements ClassFileTransformer {
         private final boolean patchEntity;
         private final boolean patchScheduler;
         private final boolean isAeClass;
+        private final boolean regionBoundDelayedTask;
 
-        public EffectMethodVisitor(MethodVisitor mv, boolean patchEntity, boolean patchScheduler, boolean isAeClass) {
+        public EffectMethodVisitor(MethodVisitor mv, boolean patchEntity, boolean patchScheduler,
+                                   boolean isAeClass, boolean regionBoundDelayedTask) {
             super(Opcodes.ASM9, mv);
             this.patchEntity = patchEntity;
             this.patchScheduler = patchScheduler;
             this.isAeClass = isAeClass;
+            this.regionBoundDelayedTask = regionBoundDelayedTask;
         }
 
         @Override
@@ -366,8 +398,20 @@ public class ApplyPotionEffectTransformer implements ClassFileTransformer {
                     && descriptor.equals("()L" + BUKKIT_SCHEDULER_CLASS + ";")) {
                 schedulerPatchCount++;
                 logInfo("[AEAddon-FoliaFix] Patching Bukkit.getScheduler() in class");
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, SCHEDULER_HELPER_CLASS, "getScheduler",
-                        "()L" + BUKKIT_SCHEDULER_CLASS + ";", false);
+                if (regionBoundDelayedTask) {
+                    // removeBlockLater(Block[] blocks, Material m): use the scheduler bound to
+                    // blocks[0]'s region so the delayed block restore runs on the owning thread.
+                    mv.visitVarInsn(Opcodes.ALOAD, 1);
+                    mv.visitInsn(Opcodes.ICONST_0);
+                    mv.visitInsn(Opcodes.AALOAD);
+                    mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "org/bukkit/block/Block", "getLocation",
+                            "()Lorg/bukkit/Location;", true);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, SCHEDULER_HELPER_CLASS, "getSchedulerAt",
+                            "(Lorg/bukkit/Location;)L" + BUKKIT_SCHEDULER_CLASS + ";", false);
+                } else {
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, SCHEDULER_HELPER_CLASS, "getScheduler",
+                            "()L" + BUKKIT_SCHEDULER_CLASS + ";", false);
+                }
                 return;
             }
 
@@ -748,13 +792,16 @@ public class ApplyPotionEffectTransformer implements ClassFileTransformer {
         private final String helperOwner;
         private final String methodName;
         private final String methodDescriptor;
+        private final boolean isStatic;
         private boolean codeStarted = false;
 
-        public DelegateToHelperMethodRewriter(MethodVisitor mv, String helperOwner, String methodName, String methodDescriptor) {
+        public DelegateToHelperMethodRewriter(MethodVisitor mv, String helperOwner, String methodName,
+                                              String methodDescriptor, boolean isStatic) {
             super(Opcodes.ASM9, mv);
             this.helperOwner = helperOwner;
             this.methodName = methodName;
             this.methodDescriptor = methodDescriptor;
+            this.isStatic = isStatic;
         }
 
         @Override
@@ -866,8 +913,8 @@ public class ApplyPotionEffectTransformer implements ClassFileTransformer {
         }
 
         private void emitNewBody() {
-            // Load all parameters (target methods are static, so slots start at 0).
-            int slot = 0;
+            // Load all parameters; non-static methods start at slot 1 (slot 0 is 'this').
+            int slot = isStatic ? 0 : 1;
             for (Type argType : Type.getArgumentTypes(methodDescriptor)) {
                 int loadOpcode;
                 switch (argType.getSort()) {
