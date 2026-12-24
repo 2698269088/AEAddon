@@ -29,6 +29,7 @@ public class ApplyPotionEffectTransformer implements ClassFileTransformer {
 
     // Debug counters
     private static int transformCallCount = 0;
+    private static int transformedClassCount = 0;
     private static int schedulerPatchCount = 0;
     private static int bukkitRunnablePatchCount = 0;
     private static int foliaSchedulerAsyncRewriteCount = 0;
@@ -49,8 +50,14 @@ public class ApplyPotionEffectTransformer implements ClassFileTransformer {
     private static final String BUKKIT_SCHEDULER_CLASS = "org/bukkit/scheduler/BukkitScheduler";
     private static final String ACTION_EXECUTION_CLASS = "net/advancedplugins/ae/impl/effects/effects/actions/ActionExecution";
 
+    private static final String AE_LIBS_PREFIX = "net/advancedplugins/ae/libs/";
+
     public static void setPluginLogger(java.util.logging.Logger logger) {
         pluginLogger = logger;
+    }
+
+    public static boolean wasAnyClassTransformed() {
+        return transformedClassCount > 0;
     }
 
     public static String getDebugStats() {
@@ -240,20 +247,30 @@ public class ApplyPotionEffectTransformer implements ClassFileTransformer {
             return null;
         }
 
-        // Patch all AdvancedEnchantments classes for scheduler issues.
-        // Entity operation patches are limited to known effect classes.
+        // Shaded third-party libraries never call Bukkit schedulers or entity APIs.
+        if (className.startsWith(AE_LIBS_PREFIX)) {
+            return null;
+        }
+
         boolean isAeClass = className.startsWith("net/advancedplugins/ae/");
         if (!isAeClass && !ALL_TARGET_CLASSES.contains(className)) {
             return null;
         }
 
         boolean patchEntity = ENTITY_TARGET_CLASSES.contains(className);
-        boolean patchScheduler = isAeClass;
         boolean patchFoliaSchedulerAsync = "net/advancedplugins/ae/impl/utils/FoliaScheduler".equals(className);
         boolean patchConcurrency = ACTION_EXECUTION_CLASS.equals(className);
+        boolean hasSchedulerUsage = containsAnyToken(classfileBuffer, "getScheduler", "runTask", "BukkitRunnable");
+        boolean hasTeleportUsage = containsAnyToken(classfileBuffer, "teleport");
+        boolean patchScheduler = isAeClass && (
+                SCHEDULER_TARGET_CLASSES.contains(className)
+                        || REALLY_FAST_BLOCK_HANDLER_CLASS.equals(className)
+                        || BLOCK_LATE_RESTORE_CLASSES.contains(className)
+                        || hasSchedulerUsage
+        );
 
-        // OPTIMIZATION: If nothing to patch, skip quickly
-        if (!patchEntity && !patchScheduler && !patchFoliaSchedulerAsync && !patchConcurrency) {
+        // Skip classes that have nothing to patch instead of running ASM frame computation on them.
+        if (!patchEntity && !patchScheduler && !patchFoliaSchedulerAsync && !patchConcurrency && !(isAeClass && hasTeleportUsage)) {
             return null;
         }
 
@@ -269,11 +286,22 @@ public class ApplyPotionEffectTransformer implements ClassFileTransformer {
             reader.accept(visitor, ClassReader.EXPAND_FRAMES);
 
             logInfo("[AEAddon-FoliaFix] Transformed class: " + className);
+            transformedClassCount++;
             return writer.toByteArray();
         } catch (Exception e) {
             logWarning("[AEAddon-FoliaFix] Failed to transform class " + className + ": " + e.getMessage(), e);
             return null;
         }
+    }
+
+    private static boolean containsAnyToken(byte[] data, String... tokens) {
+        String text = new String(data, java.nio.charset.StandardCharsets.ISO_8859_1);
+        for (String token : tokens) {
+            if (text.contains(token)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static class SafeClassWriter extends ClassWriter {

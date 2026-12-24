@@ -3,6 +3,7 @@ target/
 
 # Local build dependency: AdvancedEnchantments is a paid plugin, do not redistribute its jar
 lib/
+AE/
 
 # IDE
 .idea/

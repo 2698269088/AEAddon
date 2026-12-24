@@ -67,6 +67,19 @@ public class AEFoliaByteBuddyPatcher {
         }
     }
     
+    private static List<Class<?>> collectTransformableClasses() {
+        List<Class<?>> targetClasses = new ArrayList<>();
+        for (Class<?> clazz : instrumentation.getAllLoadedClasses()) {
+            String name = clazz.getName();
+            if (name.startsWith("net.advancedplugins.ae.")
+                    && !name.startsWith("net.advancedplugins.ae.libs.")
+                    && !name.contains("$$Lambda")) {
+                targetClasses.add(clazz);
+            }
+        }
+        return targetClasses;
+    }
+
     private static void initFoliaScheduler() {
         try {
             regionScheduler = Bukkit.getServer().getClass().getMethod("getRegionScheduler").invoke(Bukkit.getServer());
@@ -91,13 +104,7 @@ public class AEFoliaByteBuddyPatcher {
         instrumentation.addTransformer(transformer, true);
         
         // Collect target classes first to show progress
-        List<Class<?>> targetClasses = new ArrayList<>();
-        for (Class<?> clazz : instrumentation.getAllLoadedClasses()) {
-            String name = clazz.getName();
-            if (name.startsWith("net.advancedplugins.ae.")) {
-                targetClasses.add(clazz);
-            }
-        }
+        List<Class<?>> targetClasses = collectTransformableClasses();
         
         int total = targetClasses.size();
         
@@ -185,13 +192,7 @@ public class AEFoliaByteBuddyPatcher {
         }
         
         // Collect target classes first to show progress
-        List<Class<?>> targetClasses = new ArrayList<>();
-        for (Class<?> clazz : instrumentation.getAllLoadedClasses()) {
-            String name = clazz.getName();
-            if (name.startsWith("net.advancedplugins.ae.")) {
-                targetClasses.add(clazz);
-            }
-        }
+        List<Class<?>> targetClasses = collectTransformableClasses();
         
         int total = targetClasses.size();
         

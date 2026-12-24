@@ -74,12 +74,15 @@ public final class AEAddon extends JavaPlugin implements Listener {
     @EventHandler
     public void onPluginEnable(PluginEnableEvent event) {
         if (event.getPlugin().getName().equals("AdvancedEnchantments") && !aePatchApplied) {
-            getLogger().info("[AEAddon] 检测到 AdvancedEnchantments 已启动，应用额外补丁...");
             try {
-                // 重新尝试转换已加载的AE类
-                top.mcocet.aEAddon.foliafix.AEFoliaByteBuddyPatcher.retransformLoadedClasses(this);
+                if (top.mcocet.aEAddon.foliafix.ApplyPotionEffectTransformer.wasAnyClassTransformed()) {
+                    getLogger().info("[AEAddon] AE 类已在加载阶段完成转换，跳过重复 retransform");
+                } else {
+                    getLogger().info("[AEAddon] 未检测到加载期转换，执行额外补丁...");
+                    top.mcocet.aEAddon.foliafix.AEFoliaByteBuddyPatcher.retransformLoadedClasses(this);
+                    getLogger().info("[AEAddon] AdvancedEnchantments 额外补丁应用成功");
+                }
                 aePatchApplied = true;
-                getLogger().info("[AEAddon] AdvancedEnchantments 额外补丁应用成功");
             } catch (Exception e) {
                 getLogger().warning("[AEAddon] 无法应用额外补丁: " + e.getMessage());
             }
